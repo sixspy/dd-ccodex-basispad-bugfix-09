@@ -32,6 +32,15 @@ def summary(user=Depends(current_user)):
             "SELECT COUNT(*) c FROM settle_batches WHERE official=1"
         ).fetchone()["c"]
         wallet_bal = conn.execute("SELECT COALESCE(SUM(balance),0) s FROM wallets").fetchone()["s"]
+        # 限额覆盖健康度：无任何 active 限额的策略簿数（含通配）。
+        uncovered_sleeves = 0
+        for s in conn.execute("SELECT id FROM sleeves WHERE status='active'").fetchall():
+            row = conn.execute(
+                "SELECT 1 FROM risk_limits WHERE sleeve_id=? AND status='active' LIMIT 1",
+                (s["id"],),
+            ).fetchone()
+            if row is None:
+                uncovered_sleeves += 1
         upnl = 0.0
         for p in conn.execute("SELECT * FROM positions WHERE qty != 0").fetchall():
             mark = conn.execute(
@@ -50,4 +59,5 @@ def summary(user=Depends(current_user)):
             "official_settle_batches": official_settle,
             "wallet_balance_sum": wallet_bal,
             "aggregate_upnl": upnl,
+            "uncovered_sleeves": uncovered_sleeves,
         }

@@ -29,6 +29,7 @@ window.DashboardView = {
         { label: "官方结算", value: s.official_settle_batches ?? "-" },
         { label: "钱包余额合计", value: (s.wallet_balance_sum ?? 0).toFixed?.(2) ?? s.wallet_balance_sum },
         { label: "合计未实现盈亏", value: (s.aggregate_upnl ?? 0).toFixed?.(2) ?? s.aggregate_upnl },
+        { label: "无限额覆盖簿", value: s.uncovered_sleeves ?? "-" },
       ];
     }
   }

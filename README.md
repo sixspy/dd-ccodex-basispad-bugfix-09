@@ -38,6 +38,32 @@ python -m pytest
 python scripts/count_loc.py
 ```
 
+## 修复说明 · basispad-bugfix-09（通配限额埋雷）
+
+**缺陷**：限额查询用等值比较 `instrument_id=?`，空标的通配行
+（`instrument_id IS NULL`，表示对该策略簿全部标的生效）永不命中，
+超限委托绕过 `max_order_notional` 仍写入正式委托区；风控页只列限额行，
+把这类绕限单显示成已受控（假绿）。
+
+**修复口径（固定走甲路径，乙路径不启用）**：
+
+- 空标的限额通配**必须命中**；特定标的行为先、通配行兜底，二者与委托
+  **联查、跨表判超限**（`policies.resolve_order_limit`）。
+- 命中且超限 → **整笔拒写回滚**，正式委托零增（非影子草案，非升正）。
+- 「通配限额互斥」按簿+标的单点持锁（资源名 `risk_wildcard_limit:<簿>:<标的>`）；
+  并发争用时败方 409、零增，胜方照常判定，两路不得混用正确性口径。
+- 风控限额页新增 `/api/risk/coverage` 覆盖投影：通配行标 `wildcard=True`，
+  绕限单如实标 `breach`；委托撮合页、策略纸面簿页、永续标的页、总览页同步展示。
+
+**复现/回归（三红）**：
+
+```bash
+python -m pytest tests/bug_null_lim_red.py tests/bug_null_tkt_fake.py tests/bug_null_race.py
+python scripts/duel_null_limit_pack.py   # 并发双路：通配限额互斥
+```
+
+测试器锚：`通配修锚`，见红串：`通配修锚：空`。
+
 ## 空桩
 
 - 链上预言机桥（`chain_oracle`）

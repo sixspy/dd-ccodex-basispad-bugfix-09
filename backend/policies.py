@@ -25,6 +25,25 @@ def notional(price: float, qty: float) -> float:
     return abs(price * qty)
 
 
+def wildcard_lock_resource(sleeve_id: int, instrument_id: int) -> str:
+    """「通配限额互斥」资源名：按簿+标的加锁，争用时单点持有。"""
+    return f"risk_wildcard_limit:{sleeve_id}:{instrument_id}"
+
+
+def resolve_order_limit(conn, sleeve_id: int, instrument_id: int):
+    """通配限额命中：特定标的行为先，其次空标的通配行。
+
+    空标的行（instrument_id IS NULL）表示对该簿全部标的生效，
+    必须被通配命中；不得用等值比较把 NULL 行漏掉。
+    """
+    return conn.execute(
+        "SELECT * FROM risk_limits WHERE sleeve_id=? AND status='active'"
+        " AND (instrument_id=? OR instrument_id IS NULL)"
+        " ORDER BY CASE WHEN instrument_id IS NULL THEN 1 ELSE 0 END, id LIMIT 1",
+        (sleeve_id, instrument_id),
+    ).fetchone()
+
+
 def funding_payment(position_qty: float, rate: float, mark: float) -> float:
     """多头支付正费率；空头收取。"""
     return -position_qty * mark * rate

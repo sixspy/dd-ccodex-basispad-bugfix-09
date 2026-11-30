@@ -1,10 +1,26 @@
 window.RiskView = {
-  props: ["limits", "requests", "sleeves"],
+  props: ["limits", "requests", "sleeves", "coverage"],
   emits: ["refresh"],
   data() {
     return { form: { code: "", sleeve_id: "", action: "freeze_sleeve" }, err: "" };
   },
+  computed: {
+    coverageMap() {
+      const m = {};
+      for (const c of this.coverage || []) m[c.sleeve_id] = c;
+      return m;
+    },
+  },
   methods: {
+    coverageOf(sid) {
+      return this.coverageMap[sid] || { status: "uncovered", wildcard: false, covered_instruments: [], breaches: [] };
+    },
+    statusClass(s) {
+      return s === "breach" ? "bad" : (s === "covered" ? "ok" : "warn");
+    },
+    statusLabel(s) {
+      return s === "breach" ? "绕限" : (s === "covered" ? "已受控" : "未覆盖");
+    },
     async submit() {
       this.err = "";
       try {
@@ -27,11 +43,32 @@ window.RiskView = {
     <div class="panel">
       <h3>限额</h3>
       <table>
-        <thead><tr><th>ID</th><th>簿</th><th>标的</th><th>仓位上限</th><th>单笔名义</th><th>状态</th></tr></thead>
+        <thead><tr><th>ID</th><th>簿</th><th>标的</th><th>仓位上限</th><th>单笔名义</th><th>通配</th><th>状态</th></tr></thead>
         <tbody>
           <tr v-for="r in limits" :key="r.id">
-            <td>{{ r.id }}</td><td>{{ r.sleeve_id }}</td><td>{{ r.instrument_id }}</td>
-            <td>{{ r.max_position }}</td><td>{{ r.max_order_notional }}</td><td>{{ r.status }}</td>
+            <td>{{ r.id }}</td><td>{{ r.sleeve_id }}</td>
+            <td>{{ r.instrument_id === null ? "全部标的（通配）" : r.instrument_id }}</td>
+            <td>{{ r.max_position }}</td><td>{{ r.max_order_notional }}</td>
+            <td><span class="tag" :class="r.wildcard ? 'ok' : ''">{{ r.wildcard ? "通配" : "特定" }}</span></td>
+            <td>{{ r.status }}</td>
+          </tr>
+        </tbody>
+      </table>
+    </div>
+    <div class="panel">
+      <h3>限额覆盖</h3>
+      <table>
+        <thead><tr><th>簿</th><th>覆盖状态</th><th>通配</th><th>受控标的</th><th>绕限委托</th></tr></thead>
+        <tbody>
+          <tr v-for="s in sleeves" :key="s.id">
+            <td>{{ s.code }}</td>
+            <td><span class="tag" :class="statusClass(coverageOf(s.id).status)">{{ statusLabel(coverageOf(s.id).status) }}</span></td>
+            <td>{{ coverageOf(s.id).wildcard ? "是" : "否" }}</td>
+            <td>{{ (coverageOf(s.id).covered_instruments || []).join(", ") || "—" }}</td>
+            <td>
+              <span v-if="!coverageOf(s.id).breaches || !coverageOf(s.id).breaches.length">—</span>
+              <span v-for="b in coverageOf(s.id).breaches" :key="b.code" class="tag bad" style="margin-right:4px">{{ b.code }}</span>
+            </td>
           </tr>
         </tbody>
       </table>

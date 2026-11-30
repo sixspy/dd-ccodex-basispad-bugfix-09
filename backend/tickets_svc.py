@@ -2,14 +2,23 @@
 from __future__ import annotations
 
 import time
+import uuid
 
 from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel
 
 from auth import current_user, require_roles
 from db import audit, connect, row_to_dict
+from locks import acquire_lock, release_lock
 from models import ORDER_TYPES, SIDES, TICKET_STATUSES
-from policies import assert_writable_role, notional, round_px, round_qty
+from policies import (
+    assert_writable_role,
+    notional,
+    resolve_order_limit,
+    round_px,
+    round_qty,
+    wildcard_lock_resource,
+)
 
 router = APIRouter(prefix="/api/tickets", tags=["tickets"])
 
@@ -81,39 +90,58 @@ def create_ticket(body: TicketBody, user=Depends(require_roles("admin", "trader"
             "SELECT mark FROM mark_prices WHERE instrument_id=?", (body.instrument_id,)
         ).fetchone()
         ref = price if price is not None else (mark["mark"] if mark else 0)
-        # BUGFIX-09 埋雷：限额查询等值比较，NULL 通配永不命中
-        lim = conn.execute(
-            "SELECT * FROM risk_limits WHERE sleeve_id=? AND instrument_id=?",
-            (body.sleeve_id, body.instrument_id),
-        ).fetchone()
-        if lim and notional(ref, qty) > lim["max_order_notional"]:
-            raise HTTPException(409, "超过单笔名义限额")
-        if conn.execute("SELECT 1 FROM tickets WHERE code=?", (body.code,)).fetchone():
-            raise HTTPException(409, "code 已存在")
-        now = time.time()
-        cur = conn.execute(
-            "INSERT INTO tickets(code,sleeve_id,instrument_id,side,order_type,price,qty,filled_qty,"
-            "status,leverage,created_by,created_at,note) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",
-            (
-                body.code,
-                body.sleeve_id,
-                body.instrument_id,
-                body.side,
-                body.order_type,
-                price,
-                qty,
-                0,
-                "open",
-                body.leverage,
-                user["username"],
-                now,
-                body.note,
-            ),
-        )
-        tid = cur.lastrowid
-        audit(conn, user["username"], "create", "ticket", tid, body.code)
-        conn.commit()
-        return row_to_dict(conn.execute("SELECT * FROM tickets WHERE id=?", (tid,)).fetchone())
+        notl = notional(ref, qty)
+        # BUGFIX-09：空标的通配限额必须命中；与特定标的限额联查、跨表判超限。
+        # 通配限额互斥按簿+标的单点持锁，争用败方零增；命中即整笔拒写回滚。
+        resource = wildcard_lock_resource(body.sleeve_id, body.instrument_id)
+        holder = f"{user['username']}:{uuid.uuid4().hex}"
+        acquire_lock(conn, resource, holder, "ticket_limit")
+        try:
+            lim = resolve_order_limit(conn, body.sleeve_id, body.instrument_id)
+            if lim is not None:
+                limit_kind = "wildcard" if lim["instrument_id"] is None else "specific"
+                if notl > lim["max_order_notional"]:
+                    # 甲路径：命中即整笔拒写，正式委托零增。
+                    audit(
+                        conn,
+                        user["username"],
+                        "reject_limit",
+                        "ticket",
+                        body.code,
+                        f"sleeve={body.sleeve_id} inst={body.instrument_id}"
+                        f" kind={limit_kind} notional={notl} max={lim['max_order_notional']}",
+                    )
+                    conn.commit()
+                    raise HTTPException(409, "超过单笔名义限额")
+            if conn.execute("SELECT 1 FROM tickets WHERE code=?", (body.code,)).fetchone():
+                raise HTTPException(409, "code 已存在")
+            now = time.time()
+            cur = conn.execute(
+                "INSERT INTO tickets(code,sleeve_id,instrument_id,side,order_type,price,qty,filled_qty,"
+                "status,leverage,created_by,created_at,note) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                (
+                    body.code,
+                    body.sleeve_id,
+                    body.instrument_id,
+                    body.side,
+                    body.order_type,
+                    price,
+                    qty,
+                    0,
+                    "open",
+                    body.leverage,
+                    user["username"],
+                    now,
+                    body.note,
+                ),
+            )
+            tid = cur.lastrowid
+            audit(conn, user["username"], "create", "ticket", tid, body.code)
+            conn.commit()
+            return row_to_dict(conn.execute("SELECT * FROM tickets WHERE id=?", (tid,)).fetchone())
+        finally:
+            release_lock(conn, resource, holder)
+            conn.commit()
 
 
 @router.post("/{tid}/cancel")

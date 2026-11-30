@@ -1,6 +1,7 @@
 """写路径资源锁。"""
 from __future__ import annotations
 
+import sqlite3
 import time
 from typing import Annotated
 
@@ -20,16 +21,26 @@ class LockBody(BaseModel):
 
 
 def acquire_lock(conn, resource: str, holder: str, reason: str = "", ttl_sec: int = 120) -> None:
+    """独占获取写锁。以 UNIQUE(resource) 做单点仲裁，争用败方 409 零改。"""
     now = time.time()
     conn.execute("DELETE FROM write_locks WHERE expires_at < ?", (now,))
-    row = conn.execute("SELECT * FROM write_locks WHERE resource=?", (resource,)).fetchone()
-    if row and row["holder"] != holder and row["expires_at"] > now:
-        raise HTTPException(409, f"资源锁定中: {resource} by {row['holder']}")
-    conn.execute("DELETE FROM write_locks WHERE resource=?", (resource,))
-    conn.execute(
-        "INSERT INTO write_locks(resource,holder,reason,expires_at) VALUES(?,?,?,?)",
-        (resource, holder, reason, now + ttl_sec),
-    )
+    try:
+        conn.execute(
+            "INSERT INTO write_locks(resource,holder,reason,expires_at) VALUES(?,?,?,?)",
+            (resource, holder, reason, now + ttl_sec),
+        )
+    except sqlite3.IntegrityError:
+        row = conn.execute("SELECT * FROM write_locks WHERE resource=?", (resource,)).fetchone()
+        if row is not None and row["holder"] == holder:
+            conn.execute(
+                "UPDATE write_locks SET reason=?, expires_at=? WHERE resource=?",
+                (reason, now + ttl_sec, resource),
+            )
+        else:
+            conn.rollback()
+            owner = row["holder"] if row is not None else "?"
+            raise HTTPException(409, f"资源锁定中: {resource} by {owner}")
+    conn.commit()
 
 
 def release_lock(conn, resource: str, holder: str) -> None:

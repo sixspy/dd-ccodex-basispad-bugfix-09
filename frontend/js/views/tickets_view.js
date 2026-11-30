@@ -1,12 +1,22 @@
 window.TicketsView = {
-  props: ["rows", "instruments", "sleeves"],
+  props: ["rows", "instruments", "sleeves", "coverage"],
   emits: ["refresh"],
   data() {
-    return { form: { code: "", sleeve_id: "", instrument_id: "", side: "buy", order_type: "limit", price: "", qty: "", leverage: 5 }, err: "" };
+    return { form: { code: "", sleeve_id: "", instrument_id: "", side: "buy", order_type: "limit", price: "", qty: "", leverage: 5 }, err: "", result: "" };
+  },
+  computed: {
+    breachCodes() {
+      const s = new Set();
+      for (const c of this.coverage || []) {
+        for (const b of c.breaches || []) s.add(b.code);
+      }
+      return s;
+    },
   },
   methods: {
     async submit() {
       this.err = "";
+      this.result = "";
       try {
         const body = {
           code: this.form.code,
@@ -18,7 +28,9 @@ window.TicketsView = {
           qty: Number(this.form.qty),
           leverage: Number(this.form.leverage),
         };
-        await BasisAPI.createTicket(body);
+        const t = await BasisAPI.createTicket(body);
+        // 只在正式委托回执确认落库后才算成功，拒写不得假绿。
+        this.result = "已受理 " + t.code;
         this.$emit("refresh");
       } catch (e) { this.err = e.message; }
     },
@@ -51,6 +63,7 @@ window.TicketsView = {
       </div>
       <div class="row"><button class="btn" @click="submit">提交委托</button></div>
       <div class="err" v-if="err">{{ err }}</div>
+      <div class="meta" v-if="result">{{ result }}</div>
     </div>
     <div class="panel">
       <h3>委托列表</h3>
@@ -60,7 +73,10 @@ window.TicketsView = {
           <tr v-for="r in rows" :key="r.id">
             <td>{{ r.code }}</td><td>{{ r.sleeve_id }}</td><td>{{ r.instrument_id }}</td>
             <td>{{ r.side }}</td><td>{{ r.price }}</td><td>{{ r.qty }}</td><td>{{ r.filled_qty }}</td>
-            <td>{{ r.status }}</td>
+            <td>
+              <span class="tag" :class="breachCodes.has(r.code) ? 'bad' : ''">{{ r.status }}</span>
+              <span class="tag bad" v-if="breachCodes.has(r.code)" style="margin-left:4px">绕限</span>
+            </td>
             <td>
               <button class="btn secondary" v-if="r.status==='open'||r.status==='partial'" @click="match(r.id)">撮合</button>
               <button class="btn danger" v-if="r.status==='open'||r.status==='partial'" @click="cancel(r.id)">撤单</button>

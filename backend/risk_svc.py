@@ -10,7 +10,7 @@ from pydantic import BaseModel
 from auth import current_user, require_roles
 from db import audit, connect, row_to_dict
 from models import RISK_ACTIONS
-from policies import assert_writable_role
+from policies import assert_writable_role, notional, resolve_order_limit
 
 router = APIRouter(prefix="/api/risk", tags=["risk"])
 
@@ -31,9 +31,81 @@ class RiskReqBody(BaseModel):
 
 @router.get("/limits")
 def list_limits(user=Depends(current_user)):
-    # BUGFIX-09 埋雷：风控页把绕限委托当成已受控假绿
     with connect() as conn:
-        return [dict(r) for r in conn.execute("SELECT * FROM risk_limits ORDER BY id").fetchall()]
+        rows = []
+        for r in conn.execute("SELECT * FROM risk_limits ORDER BY id").fetchall():
+            d = dict(r)
+            # 空标的限额行是通配行：显式标注，禁止以空值冒充「无限制」。
+            d["wildcard"] = d["instrument_id"] is None
+            rows.append(d)
+        return rows
+
+
+@router.get("/coverage")
+def risk_coverage(user=Depends(current_user)):
+    """限额覆盖投影：通配命中 + 特定标的联查同一口径，绕限单如实标 breach。
+
+    修复前风控页只列限额行，空标的通配被当作无限制，绕限委托显示为已受控（假绿）。
+    """
+    with connect() as conn:
+        sleeves = conn.execute("SELECT id FROM sleeves ORDER BY id").fetchall()
+        instruments = [r["id"] for r in conn.execute("SELECT id FROM instruments").fetchall()]
+        rows = []
+        for s in sleeves:
+            sid = s["id"]
+            limits = conn.execute(
+                "SELECT * FROM risk_limits WHERE sleeve_id=? AND status='active' ORDER BY id",
+                (sid,),
+            ).fetchall()
+            wildcard = any(l["instrument_id"] is None for l in limits)
+            specific = {l["instrument_id"]: l for l in limits if l["instrument_id"] is not None}
+            covered = [
+                iid for iid in instruments
+                if iid in specific or wildcard
+            ]
+            # 逐单核验：用与委托侧同一解析（特定优先、通配兜底）重算名义。
+            breaches = []
+            for t in conn.execute(
+                "SELECT * FROM tickets WHERE sleeve_id=? AND status IN ('open','partial')",
+                (sid,),
+            ).fetchall():
+                ref = t["price"]
+                if ref is None:
+                    m = conn.execute(
+                        "SELECT mark FROM mark_prices WHERE instrument_id=?", (t["instrument_id"],)
+                    ).fetchone()
+                    ref = m["mark"] if m else 0
+                lim = resolve_order_limit(conn, sid, t["instrument_id"])
+                limit_val = lim["max_order_notional"] if lim is not None else None
+                if lim is None or notional(ref, t["qty"]) > limit_val:
+                    breaches.append(
+                        {
+                            "code": t["code"],
+                            "instrument_id": t["instrument_id"],
+                            "notional": notional(ref, t["qty"]),
+                            "max_order_notional": limit_val,
+                        }
+                    )
+            if breaches:
+                status = "breach"
+            elif wildcard or specific:
+                status = "covered"
+            else:
+                status = "uncovered"
+            rows.append(
+                {
+                    "sleeve_id": sid,
+                    "wildcard": wildcard,
+                    "covered_instruments": covered,
+                    "max_order_notional": (
+                        next(l["max_order_notional"] for l in limits if l["instrument_id"] is None)
+                        if wildcard else None
+                    ),
+                    "status": status,
+                    "breaches": breaches,
+                }
+            )
+        return rows
 
 
 @router.post("/limits")

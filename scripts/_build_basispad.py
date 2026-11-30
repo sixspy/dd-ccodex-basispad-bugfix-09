@@ -818,6 +818,7 @@ def logout(authorization: Annotated[str | None, Header()] = None):
         '''"""写路径资源锁。"""
 from __future__ import annotations
 
+import sqlite3
 import time
 from typing import Annotated
 
@@ -837,16 +838,26 @@ class LockBody(BaseModel):
 
 
 def acquire_lock(conn, resource: str, holder: str, reason: str = "", ttl_sec: int = 120) -> None:
+    """独占获取写锁。以 UNIQUE(resource) 做单点仲裁，争用败方 409 零改。"""
     now = time.time()
     conn.execute("DELETE FROM write_locks WHERE expires_at < ?", (now,))
-    row = conn.execute("SELECT * FROM write_locks WHERE resource=?", (resource,)).fetchone()
-    if row and row["holder"] != holder and row["expires_at"] > now:
-        raise HTTPException(409, f"资源锁定中: {resource} by {row['holder']}")
-    conn.execute("DELETE FROM write_locks WHERE resource=?", (resource,))
-    conn.execute(
-        "INSERT INTO write_locks(resource,holder,reason,expires_at) VALUES(?,?,?,?)",
-        (resource, holder, reason, now + ttl_sec),
-    )
+    try:
+        conn.execute(
+            "INSERT INTO write_locks(resource,holder,reason,expires_at) VALUES(?,?,?,?)",
+            (resource, holder, reason, now + ttl_sec),
+        )
+    except sqlite3.IntegrityError:
+        row = conn.execute("SELECT * FROM write_locks WHERE resource=?", (resource,)).fetchone()
+        if row is not None and row["holder"] == holder:
+            conn.execute(
+                "UPDATE write_locks SET reason=?, expires_at=? WHERE resource=?",
+                (reason, now + ttl_sec, resource),
+            )
+        else:
+            conn.rollback()
+            owner = row["holder"] if row is not None else "?"
+            raise HTTPException(409, f"资源锁定中: {resource} by {owner}")
+    conn.commit()
 
 
 def release_lock(conn, resource: str, holder: str) -> None:
@@ -903,6 +914,25 @@ def round_qty(qty: float, lot: float) -> float:
 
 def notional(price: float, qty: float) -> float:
     return abs(price * qty)
+
+
+def wildcard_lock_resource(sleeve_id: int, instrument_id: int) -> str:
+    """「通配限额互斥」资源名：按簿+标的加锁，争用时单点持有。"""
+    return f"risk_wildcard_limit:{sleeve_id}:{instrument_id}"
+
+
+def resolve_order_limit(conn, sleeve_id: int, instrument_id: int):
+    """通配限额命中：特定标的行为先，其次空标的通配行。
+
+    空标的行（instrument_id IS NULL）表示对该簿全部标的生效，
+    必须被通配命中；不得用等值比较把 NULL 行漏掉。
+    """
+    return conn.execute(
+        "SELECT * FROM risk_limits WHERE sleeve_id=? AND status='active'"
+        " AND (instrument_id=? OR instrument_id IS NULL)"
+        " ORDER BY CASE WHEN instrument_id IS NULL THEN 1 ELSE 0 END, id LIMIT 1",
+        (sleeve_id, instrument_id),
+    ).fetchone()
 
 
 def funding_payment(position_qty: float, rate: float, mark: float) -> float:
@@ -1210,14 +1240,23 @@ def freeze_sleeve(sid: int, user=Depends(require_roles("admin"))):
 from __future__ import annotations
 
 import time
+import uuid
 
 from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel
 
 from auth import current_user, require_roles
 from db import audit, connect, row_to_dict
+from locks import acquire_lock, release_lock
 from models import ORDER_TYPES, SIDES, TICKET_STATUSES
-from policies import assert_writable_role, notional, round_px, round_qty
+from policies import (
+    assert_writable_role,
+    notional,
+    resolve_order_limit,
+    round_px,
+    round_qty,
+    wildcard_lock_resource,
+)
 
 router = APIRouter(prefix="/api/tickets", tags=["tickets"])
 
@@ -1289,38 +1328,58 @@ def create_ticket(body: TicketBody, user=Depends(require_roles("admin", "trader"
             "SELECT mark FROM mark_prices WHERE instrument_id=?", (body.instrument_id,)
         ).fetchone()
         ref = price if price is not None else (mark["mark"] if mark else 0)
-        lim = conn.execute(
-            "SELECT * FROM risk_limits WHERE sleeve_id=? AND (instrument_id IS NULL OR instrument_id=?)",
-            (body.sleeve_id, body.instrument_id),
-        ).fetchone()
-        if lim and notional(ref, qty) > lim["max_order_notional"]:
-            raise HTTPException(409, "超过单笔名义限额")
-        if conn.execute("SELECT 1 FROM tickets WHERE code=?", (body.code,)).fetchone():
-            raise HTTPException(409, "code 已存在")
-        now = time.time()
-        cur = conn.execute(
-            "INSERT INTO tickets(code,sleeve_id,instrument_id,side,order_type,price,qty,filled_qty,"
-            "status,leverage,created_by,created_at,note) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",
-            (
-                body.code,
-                body.sleeve_id,
-                body.instrument_id,
-                body.side,
-                body.order_type,
-                price,
-                qty,
-                0,
-                "open",
-                body.leverage,
-                user["username"],
-                now,
-                body.note,
-            ),
-        )
-        tid = cur.lastrowid
-        audit(conn, user["username"], "create", "ticket", tid, body.code)
-        conn.commit()
-        return row_to_dict(conn.execute("SELECT * FROM tickets WHERE id=?", (tid,)).fetchone())
+        notl = notional(ref, qty)
+        # BUGFIX-09：空标的通配限额必须命中；与特定标的限额联查、跨表判超限。
+        # 通配限额互斥按簿+标的单点持锁，争用败方零增；命中即整笔拒写回滚。
+        resource = wildcard_lock_resource(body.sleeve_id, body.instrument_id)
+        holder = f"{user['username']}:{uuid.uuid4().hex}"
+        acquire_lock(conn, resource, holder, "ticket_limit")
+        try:
+            lim = resolve_order_limit(conn, body.sleeve_id, body.instrument_id)
+            if lim is not None:
+                limit_kind = "wildcard" if lim["instrument_id"] is None else "specific"
+                if notl > lim["max_order_notional"]:
+                    # 甲路径：命中即整笔拒写，正式委托零增。
+                    audit(
+                        conn,
+                        user["username"],
+                        "reject_limit",
+                        "ticket",
+                        body.code,
+                        f"sleeve={body.sleeve_id} inst={body.instrument_id}"
+                        f" kind={limit_kind} notional={notl} max={lim['max_order_notional']}",
+                    )
+                    conn.commit()
+                    raise HTTPException(409, "超过单笔名义限额")
+            if conn.execute("SELECT 1 FROM tickets WHERE code=?", (body.code,)).fetchone():
+                raise HTTPException(409, "code 已存在")
+            now = time.time()
+            cur = conn.execute(
+                "INSERT INTO tickets(code,sleeve_id,instrument_id,side,order_type,price,qty,filled_qty,"
+                "status,leverage,created_by,created_at,note) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                (
+                    body.code,
+                    body.sleeve_id,
+                    body.instrument_id,
+                    body.side,
+                    body.order_type,
+                    price,
+                    qty,
+                    0,
+                    "open",
+                    body.leverage,
+                    user["username"],
+                    now,
+                    body.note,
+                ),
+            )
+            tid = cur.lastrowid
+            audit(conn, user["username"], "create", "ticket", tid, body.code)
+            conn.commit()
+            return row_to_dict(conn.execute("SELECT * FROM tickets WHERE id=?", (tid,)).fetchone())
+        finally:
+            release_lock(conn, resource, holder)
+            conn.commit()
 
 
 @router.post("/{tid}/cancel")
@@ -2122,7 +2181,7 @@ from pydantic import BaseModel
 from auth import current_user, require_roles
 from db import audit, connect, row_to_dict
 from models import RISK_ACTIONS
-from policies import assert_writable_role
+from policies import assert_writable_role, notional, resolve_order_limit
 
 router = APIRouter(prefix="/api/risk", tags=["risk"])
 
@@ -2144,7 +2203,77 @@ class RiskReqBody(BaseModel):
 @router.get("/limits")
 def list_limits(user=Depends(current_user)):
     with connect() as conn:
-        return [dict(r) for r in conn.execute("SELECT * FROM risk_limits ORDER BY id").fetchall()]
+        rows = []
+        for r in conn.execute("SELECT * FROM risk_limits ORDER BY id").fetchall():
+            d = dict(r)
+            # 空标的限额行是通配行：显式标注，禁止以空值冒充「无限制」。
+            d["wildcard"] = d["instrument_id"] is None
+            rows.append(d)
+        return rows
+
+
+@router.get("/coverage")
+def risk_coverage(user=Depends(current_user)):
+    """限额覆盖投影：通配命中 + 特定标的联查同一口径，绕限单如实标 breach。
+
+    修复前风控页只列限额行，空标的通配被当作无限制，绕限委托显示为已受控（假绿）。
+    """
+    with connect() as conn:
+        sleeves = conn.execute("SELECT id FROM sleeves ORDER BY id").fetchall()
+        instruments = [r["id"] for r in conn.execute("SELECT id FROM instruments").fetchall()]
+        rows = []
+        for s in sleeves:
+            sid = s["id"]
+            limits = conn.execute(
+                "SELECT * FROM risk_limits WHERE sleeve_id=? AND status='active' ORDER BY id",
+                (sid,),
+            ).fetchall()
+            wildcard = any(l["instrument_id"] is None for l in limits)
+            specific = {l["instrument_id"]: l for l in limits if l["instrument_id"] is not None}
+            covered = [iid for iid in instruments if iid in specific or wildcard]
+            # 逐单核验：用与委托侧同一解析（特定优先、通配兜底）重算名义。
+            breaches = []
+            for t in conn.execute(
+                "SELECT * FROM tickets WHERE sleeve_id=? AND status IN ('open','partial')",
+                (sid,),
+            ).fetchall():
+                ref = t["price"]
+                if ref is None:
+                    m = conn.execute(
+                        "SELECT mark FROM mark_prices WHERE instrument_id=?", (t["instrument_id"],)
+                    ).fetchone()
+                    ref = m["mark"] if m else 0
+                lim = resolve_order_limit(conn, sid, t["instrument_id"])
+                limit_val = lim["max_order_notional"] if lim is not None else None
+                if lim is None or notional(ref, t["qty"]) > limit_val:
+                    breaches.append(
+                        {
+                            "code": t["code"],
+                            "instrument_id": t["instrument_id"],
+                            "notional": notional(ref, t["qty"]),
+                            "max_order_notional": limit_val,
+                        }
+                    )
+            if breaches:
+                status = "breach"
+            elif wildcard or specific:
+                status = "covered"
+            else:
+                status = "uncovered"
+            rows.append(
+                {
+                    "sleeve_id": sid,
+                    "wildcard": wildcard,
+                    "covered_instruments": covered,
+                    "max_order_notional": (
+                        next(l["max_order_notional"] for l in limits if l["instrument_id"] is None)
+                        if wildcard else None
+                    ),
+                    "status": status,
+                    "breaches": breaches,
+                }
+            )
+        return rows
 
 
 @router.post("/limits")
@@ -2482,6 +2611,15 @@ def summary(user=Depends(current_user)):
             "SELECT COUNT(*) c FROM settle_batches WHERE official=1"
         ).fetchone()["c"]
         wallet_bal = conn.execute("SELECT COALESCE(SUM(balance),0) s FROM wallets").fetchone()["s"]
+        # 限额覆盖健康度：无任何 active 限额的策略簿数（含通配）。
+        uncovered_sleeves = 0
+        for s in conn.execute("SELECT id FROM sleeves WHERE status='active'").fetchall():
+            row = conn.execute(
+                "SELECT 1 FROM risk_limits WHERE sleeve_id=? AND status='active' LIMIT 1",
+                (s["id"],),
+            ).fetchone()
+            if row is None:
+                uncovered_sleeves += 1
         upnl = 0.0
         for p in conn.execute("SELECT * FROM positions WHERE qty != 0").fetchall():
             mark = conn.execute(
@@ -2500,6 +2638,7 @@ def summary(user=Depends(current_user)):
             "official_settle_batches": official_settle,
             "wallet_balance_sum": wallet_bal,
             "aggregate_upnl": upnl,
+            "uncovered_sleeves": uncovered_sleeves,
         }
 ''',
     )
@@ -2842,6 +2981,7 @@ button.btn.danger { background: var(--danger); color: #2b0d0d; }
     lockBatch: (id) => req("/api/settle/batches/" + id + "/lock", { method: "POST" }),
     promoteBatch: (id) => req("/api/settle/batches/" + id + "/promote", { method: "POST" }),
     riskLimits: () => req("/api/risk/limits"),
+    riskCoverage: () => req("/api/risk/coverage"),
     riskRequests: () => req("/api/risk/requests"),
     createRiskReq: (body) => req("/api/risk/requests", { method: "POST", body: JSON.stringify(body) }),
     approveRisk: (id) => req("/api/risk/requests/" + id + "/approve", { method: "POST" }),
@@ -2888,21 +3028,41 @@ button.btn.danger { background: var(--danger); color: #2b0d0d; }
         { label: "官方结算", value: s.official_settle_batches ?? "-" },
         { label: "钱包余额合计", value: (s.wallet_balance_sum ?? 0).toFixed?.(2) ?? s.wallet_balance_sum },
         { label: "合计未实现盈亏", value: (s.aggregate_upnl ?? 0).toFixed?.(2) ?? s.aggregate_upnl },
+        { label: "无限额覆盖簿", value: s.uncovered_sleeves ?? "-" },
       ];
     }
   }
 };""",
         "instruments_view.js": """window.InstrumentsView = {
-  props: ["rows"],
+  props: ["rows", "coverage"],
+  computed: {
+    coverageMap() {
+      const m = {};
+      for (const c of this.coverage || []) {
+        for (const iid of c.covered_instruments || []) m[iid] = (m[iid] || 0) + 1;
+      }
+      return m;
+    },
+  },
+  methods: {
+    coveredBy(iid) {
+      return this.coverageMap[iid] || 0;
+    },
+  },
   template: `
   <div class="panel">
     <h3>永续标的</h3>
     <table>
-      <thead><tr><th>代码</th><th>名称</th><th>类型</th><th>报价</th><th>费率周期(h)</th><th>杠杆上限</th><th>状态</th></tr></thead>
+      <thead><tr><th>代码</th><th>名称</th><th>类型</th><th>报价</th><th>费率周期(h)</th><th>杠杆上限</th><th>限额覆盖簿</th><th>状态</th></tr></thead>
       <tbody>
         <tr v-for="r in rows" :key="r.id">
           <td>{{ r.symbol }}</td><td>{{ r.title }}</td><td>{{ r.kind }}</td>
           <td>{{ r.quote_ccy }}</td><td>{{ r.funding_interval_h }}</td><td>{{ r.max_leverage }}</td>
+          <td>
+            <span class="tag" :class="coveredBy(r.id) ? 'ok' : 'warn'">
+              {{ coveredBy(r.id) ? coveredBy(r.id) + " 簿" : "无覆盖" }}
+            </span>
+          </td>
           <td><span class="tag" :class="r.status==='active'?'ok':''">{{ r.status }}</span></td>
         </tr>
       </tbody>
@@ -2910,17 +3070,36 @@ button.btn.danger { background: var(--danger); color: #2b0d0d; }
   </div>`
 };""",
         "sleeves_view.js": """window.SleevesView = {
-  props: ["rows"],
+  props: ["rows", "coverage"],
   emits: ["refresh"],
+  computed: {
+    coverageMap() {
+      const m = {};
+      for (const c of this.coverage || []) m[c.sleeve_id] = c;
+      return m;
+    },
+  },
+  methods: {
+    cov(sid) {
+      return this.coverageMap[sid] || { status: "uncovered", wildcard: false, breaches: [] };
+    },
+    covClass(s) {
+      return s === "breach" ? "bad" : (s === "covered" ? "ok" : "warn");
+    },
+  },
   template: `
   <div class="panel">
     <h3>策略纸面簿</h3>
     <table>
-      <thead><tr><th>编码</th><th>名称</th><th>负责人</th><th>权益</th><th>敞口上限</th><th>状态</th></tr></thead>
+      <thead><tr><th>编码</th><th>名称</th><th>负责人</th><th>权益</th><th>敞口上限</th><th>限额覆盖</th><th>状态</th></tr></thead>
       <tbody>
         <tr v-for="r in rows" :key="r.id">
           <td>{{ r.code }}</td><td>{{ r.title }}</td><td>{{ r.owner }}</td>
           <td>{{ r.base_equity }}</td><td>{{ r.max_gross_exposure }}</td>
+          <td>
+            <span class="tag" :class="covClass(cov(r.id).status)">{{ cov(r.id).status }}</span>
+            <span class="tag" v-if="cov(r.id).wildcard" style="margin-left:4px">通配</span>
+          </td>
           <td><span class="tag" :class="r.status==='active'?'ok':(r.status==='frozen'?'warn':'')">{{ r.status }}</span></td>
         </tr>
       </tbody>
@@ -2928,14 +3107,24 @@ button.btn.danger { background: var(--danger); color: #2b0d0d; }
   </div>`
 };""",
         "tickets_view.js": """window.TicketsView = {
-  props: ["rows", "instruments", "sleeves"],
+  props: ["rows", "instruments", "sleeves", "coverage"],
   emits: ["refresh"],
   data() {
-    return { form: { code: "", sleeve_id: "", instrument_id: "", side: "buy", order_type: "limit", price: "", qty: "", leverage: 5 }, err: "" };
+    return { form: { code: "", sleeve_id: "", instrument_id: "", side: "buy", order_type: "limit", price: "", qty: "", leverage: 5 }, err: "", result: "" };
+  },
+  computed: {
+    breachCodes() {
+      const s = new Set();
+      for (const c of this.coverage || []) {
+        for (const b of c.breaches || []) s.add(b.code);
+      }
+      return s;
+    },
   },
   methods: {
     async submit() {
       this.err = "";
+      this.result = "";
       try {
         const body = {
           code: this.form.code,
@@ -2947,7 +3136,9 @@ button.btn.danger { background: var(--danger); color: #2b0d0d; }
           qty: Number(this.form.qty),
           leverage: Number(this.form.leverage),
         };
-        await BasisAPI.createTicket(body);
+        const t = await BasisAPI.createTicket(body);
+        // 只在正式委托回执确认落库后才算成功，拒写不得假绿。
+        this.result = "已受理 " + t.code;
         this.$emit("refresh");
       } catch (e) { this.err = e.message; }
     },
@@ -2980,6 +3171,7 @@ button.btn.danger { background: var(--danger); color: #2b0d0d; }
       </div>
       <div class="row"><button class="btn" @click="submit">提交委托</button></div>
       <div class="err" v-if="err">{{ err }}</div>
+      <div class="meta" v-if="result">{{ result }}</div>
     </div>
     <div class="panel">
       <h3>委托列表</h3>
@@ -2989,7 +3181,10 @@ button.btn.danger { background: var(--danger); color: #2b0d0d; }
           <tr v-for="r in rows" :key="r.id">
             <td>{{ r.code }}</td><td>{{ r.sleeve_id }}</td><td>{{ r.instrument_id }}</td>
             <td>{{ r.side }}</td><td>{{ r.price }}</td><td>{{ r.qty }}</td><td>{{ r.filled_qty }}</td>
-            <td>{{ r.status }}</td>
+            <td>
+              <span class="tag" :class="breachCodes.has(r.code) ? 'bad' : ''">{{ r.status }}</span>
+              <span class="tag bad" v-if="breachCodes.has(r.code)" style="margin-left:4px">绕限</span>
+            </td>
             <td>
               <button class="btn secondary" v-if="r.status==='open'||r.status==='partial'" @click="match(r.id)">撮合</button>
               <button class="btn danger" v-if="r.status==='open'||r.status==='partial'" @click="cancel(r.id)">撤单</button>
@@ -3262,12 +3457,28 @@ button.btn.danger { background: var(--danger); color: #2b0d0d; }
   </div>`
 };""",
         "risk_view.js": """window.RiskView = {
-  props: ["limits", "requests", "sleeves"],
+  props: ["limits", "requests", "sleeves", "coverage"],
   emits: ["refresh"],
   data() {
     return { form: { code: "", sleeve_id: "", action: "freeze_sleeve" }, err: "" };
   },
+  computed: {
+    coverageMap() {
+      const m = {};
+      for (const c of this.coverage || []) m[c.sleeve_id] = c;
+      return m;
+    },
+  },
   methods: {
+    coverageOf(sid) {
+      return this.coverageMap[sid] || { status: "uncovered", wildcard: false, covered_instruments: [], breaches: [] };
+    },
+    statusClass(s) {
+      return s === "breach" ? "bad" : (s === "covered" ? "ok" : "warn");
+    },
+    statusLabel(s) {
+      return s === "breach" ? "绕限" : (s === "covered" ? "已受控" : "未覆盖");
+    },
     async submit() {
       this.err = "";
       try {
@@ -3290,11 +3501,32 @@ button.btn.danger { background: var(--danger); color: #2b0d0d; }
     <div class="panel">
       <h3>限额</h3>
       <table>
-        <thead><tr><th>ID</th><th>簿</th><th>标的</th><th>仓位上限</th><th>单笔名义</th><th>状态</th></tr></thead>
+        <thead><tr><th>ID</th><th>簿</th><th>标的</th><th>仓位上限</th><th>单笔名义</th><th>通配</th><th>状态</th></tr></thead>
         <tbody>
           <tr v-for="r in limits" :key="r.id">
-            <td>{{ r.id }}</td><td>{{ r.sleeve_id }}</td><td>{{ r.instrument_id }}</td>
-            <td>{{ r.max_position }}</td><td>{{ r.max_order_notional }}</td><td>{{ r.status }}</td>
+            <td>{{ r.id }}</td><td>{{ r.sleeve_id }}</td>
+            <td>{{ r.instrument_id === null ? "全部标的（通配）" : r.instrument_id }}</td>
+            <td>{{ r.max_position }}</td><td>{{ r.max_order_notional }}</td>
+            <td><span class="tag" :class="r.wildcard ? 'ok' : ''">{{ r.wildcard ? "通配" : "特定" }}</span></td>
+            <td>{{ r.status }}</td>
+          </tr>
+        </tbody>
+      </table>
+    </div>
+    <div class="panel">
+      <h3>限额覆盖</h3>
+      <table>
+        <thead><tr><th>簿</th><th>覆盖状态</th><th>通配</th><th>受控标的</th><th>绕限委托</th></tr></thead>
+        <tbody>
+          <tr v-for="s in sleeves" :key="s.id">
+            <td>{{ s.code }}</td>
+            <td><span class="tag" :class="statusClass(coverageOf(s.id).status)">{{ statusLabel(coverageOf(s.id).status) }}</span></td>
+            <td>{{ coverageOf(s.id).wildcard ? "是" : "否" }}</td>
+            <td>{{ (coverageOf(s.id).covered_instruments || []).join(", ") || "—" }}</td>
+            <td>
+              <span v-if="!coverageOf(s.id).breaches || !coverageOf(s.id).breaches.length">—</span>
+              <span v-for="b in coverageOf(s.id).breaches" :key="b.code" class="tag bad" style="margin-right:4px">{{ b.code }}</span>
+            </td>
           </tr>
         </tbody>
       </table>
@@ -3471,6 +3703,7 @@ createApp({
     const liqs = ref([]);
     const batches = ref([]);
     const riskLimits = ref([]);
+    const riskCoverage = ref([]);
     const riskRequests = ref([]);
     const wallets = ref([]);
     const walletTxs = ref([]);
@@ -3510,6 +3743,7 @@ createApp({
         BasisAPI.liquidations().then((d) => (liqs.value = d)),
         BasisAPI.batches().then((d) => (batches.value = d)),
         BasisAPI.riskLimits().then((d) => (riskLimits.value = d)),
+        BasisAPI.riskCoverage().then((d) => (riskCoverage.value = d)),
         BasisAPI.riskRequests().then((d) => (riskRequests.value = d)),
         BasisAPI.wallets().then((d) => (wallets.value = d)),
         BasisAPI.walletTxs().then((d) => (walletTxs.value = d)),
@@ -3552,7 +3786,7 @@ createApp({
     return {
       user, page, loginForm, loginErr, title, summary, instruments, sleeves, tickets, fills,
       fundingSnapshots, fundingLedgers, marks, mtm, marginStates, liqs, batches,
-      riskLimits, riskRequests, wallets, walletTxs, events, stubs, health,
+      riskLimits, riskCoverage, riskRequests, wallets, walletTxs, events, stubs, health,
       refresh, doLogin, doLogout,
     };
   },
@@ -3600,15 +3834,15 @@ createApp({
         </div>
       </div>
       <DashboardView v-if="page==='dashboard'" :summary="summary" />
-      <InstrumentsView v-else-if="page==='instruments'" :rows="instruments" />
-      <SleevesView v-else-if="page==='sleeves'" :rows="sleeves" @refresh="refresh" />
-      <TicketsView v-else-if="page==='tickets'" :rows="tickets" :instruments="instruments" :sleeves="sleeves" @refresh="refresh" />
+      <InstrumentsView v-else-if="page==='instruments'" :rows="instruments" :coverage="riskCoverage" />
+      <SleevesView v-else-if="page==='sleeves'" :rows="sleeves" :coverage="riskCoverage" @refresh="refresh" />
+      <TicketsView v-else-if="page==='tickets'" :rows="tickets" :instruments="instruments" :sleeves="sleeves" :coverage="riskCoverage" @refresh="refresh" />
       <FillsView v-else-if="page==='fills'" :rows="fills" />
       <FundingView v-else-if="page==='funding'" :snapshots="fundingSnapshots" :ledgers="fundingLedgers" :instruments="instruments" @refresh="refresh" />
       <MarksView v-else-if="page==='marks'" :rows="marks" :mtm="mtm" :instruments="instruments" @refresh="refresh" />
       <MarginView v-else-if="page==='margin'" :states="marginStates" :liqs="liqs" :sleeves="sleeves" @refresh="refresh" />
       <SettleView v-else-if="page==='settle'" :batches="batches" @refresh="refresh" />
-      <RiskView v-else-if="page==='risk'" :limits="riskLimits" :requests="riskRequests" :sleeves="sleeves" @refresh="refresh" />
+      <RiskView v-else-if="page==='risk'" :limits="riskLimits" :requests="riskRequests" :sleeves="sleeves" :coverage="riskCoverage" @refresh="refresh" />
       <WalletsView v-else-if="page==='wallets'" :wallets="wallets" :txs="walletTxs" @refresh="refresh" />
       <HistoryView v-else-if="page==='history'" :events="events" />
       <StubsView v-else-if="page==='stubs'" :stubs="stubs" />

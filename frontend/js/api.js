@@ -50,6 +50,7 @@ window.BasisAPI = (function () {
     lockBatch: (id) => req("/api/settle/batches/" + id + "/lock", { method: "POST" }),
     promoteBatch: (id) => req("/api/settle/batches/" + id + "/promote", { method: "POST" }),
     riskLimits: () => req("/api/risk/limits"),
+    riskCoverage: () => req("/api/risk/coverage"),
     riskRequests: () => req("/api/risk/requests"),
     createRiskReq: (body) => req("/api/risk/requests", { method: "POST", body: JSON.stringify(body) }),
     approveRisk: (id) => req("/api/risk/requests/" + id + "/approve", { method: "POST" }),
